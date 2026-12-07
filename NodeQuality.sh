@@ -26,6 +26,8 @@ lang="cn"
 opt_ipv=""
 opt_lang=""
 err_code=0
+use_chroot=1
+result_path="/result"
 
 declare -A LANG
 # ===== English =====
@@ -46,6 +48,10 @@ LANG[en.run_iq]="Running IP Quality Test..."
 LANG[en.run_nq]="Running Network Quality Test..."
 LANG[en.run_bt]="Running Backroute Trace..."
 LANG[en.cleanup_after]="Clean Up after Installation"
+LANG[en.fallback_ask]="Notice: Unable to mount BenchOs sandbox in this environment. Fall back to direct host mode? (May install minor test dependencies on the host) [y/n] (Enter for default 'y'): "
+LANG[en.fallback_host]="Switched to direct host mode."
+LANG[en.fallback_abort]="Cancelled. No changes were made to the host."
+LANG[en.no_cap_net_raw]="Notice: Current environment lacks raw socket permission (CAP_NET_RAW); backroute trace results may show NoData."
 # ===== Chinese =====
 LANG[cn.err01]="错误：work_dir不包含'nodequality'！"
 LANG[cn.err02]="错误：不支持的参数！"
@@ -64,6 +70,10 @@ LANG[cn.run_iq]="正在运行 IP 质量测试..."
 LANG[cn.run_nq]="正在运行网络质量测试..."
 LANG[cn.run_bt]="正在运行回程路由追踪..."
 LANG[cn.cleanup_after]="安装后清理"
+LANG[cn.fallback_ask]="提示：当前环境不支持挂载 BenchOs 沙箱，是否降级为本机直跑模式？（可能会在当前系统安装少量测试依赖）[y/n]（回车默认 'y'）："
+LANG[cn.fallback_host]="已切换为本机直跑模式。"
+LANG[cn.fallback_abort]="已取消测试，未对当前系统做任何改动。"
+LANG[cn.no_cap_net_raw]="提示：当前容器缺少原始网络发包权限（CAP_NET_RAW），回程路由追踪结果可能会显示为 NoData。"
 
 function L(){
     local key="${lang}.${1}"
@@ -198,31 +208,89 @@ function pre_cleanup(){
 function clear_mount(){
     swapoff $work_dir/swap 2>/dev/null
 
-    umount $work_dir/BenchOs/proc/ 2> /dev/null
-    umount -R $work_dir/BenchOs/sys/ 2> /dev/null
-    umount -R $work_dir/BenchOs/dev/ 2> /dev/null
+    if [[ "$use_chroot" == "1" ]]; then
+        umount $work_dir/BenchOs/proc/ 2> /dev/null
+        umount -R $work_dir/BenchOs/sys/ 2> /dev/null
+        umount -R $work_dir/BenchOs/dev/ 2> /dev/null
+    fi
+}
+
+function can_mount_bench_os(){
+    local test_dir
+    test_dir="$(mktemp -d 2>/dev/null || echo "/tmp/.nq_mount_test_$$")"
+    mkdir -p "$test_dir"
+    if mount -t proc /proc "$test_dir" 2>/dev/null; then
+        umount "$test_dir" 2>/dev/null
+        rmdir "$test_dir" 2>/dev/null
+        return 0
+    fi
+    rmdir "$test_dir" 2>/dev/null
+    return 1
+}
+
+function has_cap_net_raw(){
+    local cap_hex
+    cap_hex=$(awk '/^CapEff:/{print $2}' /proc/self/status 2>/dev/null)
+    [[ -z "$cap_hex" ]] && return 0
+    (( (16#${cap_hex: -8} & 0x2000) != 0 ))
+}
+
+function confirm_fallback_to_host(){
+    local yellow='\033[1;33m'
+    local reset='\033[0m'
+    local choice
+    echo -en "${yellow}$(L fallback_ask)${reset}"
+    read choice
+    choice=${choice:-y}
+    if [[ ! "$choice" =~ ^[Yy]$ ]]; then
+        _yellow "$(L fallback_abort)"
+        trap '' INT TERM SIGHUP EXIT
+        exit 0
+    fi
+    use_chroot=0
+    _yellow "$(L fallback_host)"
+}
+
+function fallback_to_host(){
+    clear_mount
+    rm -rf "$work_dir/BenchOs"
+    use_chroot=0
+    result_path="$work_dir/result"
 }
 
 function load_bench_os(){
     cd $work_dir
     rm -rf BenchOs
 
+    if [[ "$use_chroot" != "1" ]]; then
+        result_path="$work_dir/result"
+        return
+    fi
+
     curl "-L#o" BenchOs.tar.gz $bench_os_url
     tar -xzf BenchOs.tar.gz     
     cd $work_dir/BenchOs
 
-    mount -t proc /proc proc/
-    mount --rbind /sys sys/
-    mount --make-rslave sys
-    mount --rbind /dev dev/
-    mount --make-rslave dev
+    if ! mount -t proc /proc proc/ \
+        || ! mount --rbind /sys sys/ \
+        || ! mount --make-rslave sys \
+        || ! mount --rbind /dev dev/ \
+        || ! mount --make-rslave dev; then
+        confirm_fallback_to_host
+        fallback_to_host
+        return
+    fi
 
     rm etc/resolv.conf 2>/dev/null
     cp /etc/resolv.conf etc/resolv.conf
 }
 
 function chroot_run(){
-    chroot $work_dir/BenchOs /bin/bash -c "$*"
+    if [[ "$use_chroot" == "1" ]]; then
+        chroot $work_dir/BenchOs /bin/bash -c "$*"
+    else
+        /bin/bash -c "$*"
+    fi
 }
 
 function load_part(){
@@ -231,8 +299,15 @@ function load_part(){
 }
 
 function load_3rd_program(){
-    chroot_run wget https://github.com/nxtrace/NTrace-core/releases/download/v1.3.7/nexttrace_linux_amd64 -qO /usr/local/bin/nexttrace
-    chroot_run chmod u+x /usr/local/bin/nexttrace
+    if [[ "$use_chroot" == "1" ]]; then
+        chroot_run wget https://github.com/nxtrace/NTrace-core/releases/download/v1.3.7/nexttrace_linux_amd64 -qO /usr/local/bin/nexttrace
+        chroot_run chmod u+x /usr/local/bin/nexttrace
+    else
+        mkdir -p "$work_dir/bin"
+        wget https://github.com/nxtrace/NTrace-core/releases/download/v1.3.7/nexttrace_linux_amd64 -qO "$work_dir/bin/nexttrace"
+        chmod u+x "$work_dir/bin/nexttrace"
+        export PATH="$work_dir/bin:$PATH"
+    fi
 }
 
 function run_header(){
@@ -411,29 +486,29 @@ function run_HardwareQuality(){
     [[ "$run_hardware_quality_test" =~ ^[Vv]$ ]] && params=" -V"
     pre_fetch_info # HQ预处理
     payload=$(declare -p osinfo meminfo diskinfo) # HQ预处理
-    curl -Ls https://Hardware.Check.Place | chroot_run "env NQENV=$(printf '%q' "$payload") bash -s -- $opt_lang $params -y -o /result/$hardware_quality_json_filename" # HQ预处理
+    curl -Ls https://Hardware.Check.Place | chroot_run "env NQENV=$(printf '%q' "$payload") bash -s -- $opt_lang $params -y -o $result_path/$hardware_quality_json_filename" # HQ预处理
     # 原始语句为：chroot_run bash <(curl -Ls https://Hardware.Check.Place) $opt_lang -y -o /result/$hardware_quality_json_filename
 }
 
 
 function run_ip_quality(){
-    chroot_run bash <(curl -Ls "$ip_quality_url") $opt_ipv $opt_lang -y -o /result/$ip_quality_json_filename
+    chroot_run bash <(curl -Ls "$ip_quality_url") $opt_ipv $opt_lang -y -o $result_path/$ip_quality_json_filename
 }
 
 function run_net_quality(){
     local params=""
     [[ "$run_net_quality_test" =~ ^[Ll]$ ]] && params=" -L"
-    chroot_run bash <(curl -Ls "$net_quality_url") $opt_ipv $opt_lang $params -y -o /result/$net_quality_json_filename
+    chroot_run bash <(curl -Ls "$net_quality_url") $opt_ipv $opt_lang $params -y -o $result_path/$net_quality_json_filename
 }
 
 function run_net_trace(){
-    chroot_run bash <(curl -Ls "$net_quality_url") $opt_ipv $opt_lang -R -n -S 123 -o /result/$backroute_trace_json_filename
+    chroot_run bash <(curl -Ls "$net_quality_url") $opt_ipv $opt_lang -R -n -S 123 -o $result_path/$backroute_trace_json_filename
 }
 
 uploadAPI="https://api.nodequality.com/api/v1/record"
 function upload_result(){
 
-    chroot_run zip -j - "/result/*" > $work_dir/result.zip
+    chroot_run zip -j - "$result_path/*" > $work_dir/result.zip
 
     base64 $work_dir/result.zip | curl -X POST  --data-binary @- $uploadAPI
 
@@ -441,8 +516,10 @@ function upload_result(){
 }
 
 function post_cleanup(){
-    chroot_run umount -R /dev &> /dev/null
-    chroot_run umount -R /sys &> /dev/null
+    if [[ "$use_chroot" == "1" ]]; then
+        chroot_run umount -R /dev &> /dev/null
+        chroot_run umount -R /sys &> /dev/null
+    fi
     clear_mount
 
     post_check_mount
@@ -489,6 +566,9 @@ function ask_question(){
     read run_net_quality_test
     run_net_quality_test=${run_net_quality_test:-y}
 
+    if ! has_cap_net_raw; then
+        _yellow "$(L no_cap_net_raw)"
+    fi
     echo -en "${yellow}$(L ask_bt)${reset}"
     read run_net_trace_test
     run_net_trace_test=${run_net_trace_test:-y}
@@ -498,6 +578,10 @@ function main(){
     trap 'sig_cleanup' INT TERM SIGHUP EXIT
 
     start_ascii
+
+    if ! can_mount_bench_os; then
+        confirm_fallback_to_host
+    fi
 
     ask_question
 
@@ -512,7 +596,11 @@ function main(){
 
     _green_bold "$(L basicinfo)"
 
-    result_directory=$work_dir/BenchOs/result
+    if [[ "$use_chroot" == "1" ]]; then
+        result_directory=$work_dir/BenchOs/result
+    else
+        result_directory=$work_dir/result
+    fi
     mkdir -p $result_directory
     run_header > $result_directory/$header_info_filename
 
