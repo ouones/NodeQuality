@@ -12,7 +12,7 @@
 
 使用命令为：
 ```
-bash <(curl -sL https://run.NodeQuality.com)
+bash <(curl -sL https://raw.githubusercontent.com/ouones/NodeQuality/main/NodeQuality.sh)
 ```
 ## 沙箱隔离，无痕测试
 测试脚本往往需要加载很多软件和工具，符合**把各种专用工具串起来解决问题的linux哲学**。 为了减少测试过程中安装的软件和产生的临时文件占用空间，将所有测试放在**BenchOS**内。 chroot特别适合作为测试脚本的沙箱工具，因为其**不用额外安装、极致的轻量、只有文件隔离而没有网络和内存隔离**。

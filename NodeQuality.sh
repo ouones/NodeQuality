@@ -3,7 +3,9 @@
 current_time="$(date +%Y_%m_%d_%H_%M_%S)"
 work_dir=".nodequality$current_time"
 bench_os_url="https://github.com/LloydAsp/NodeQuality/releases/download/v0.0.2/BenchOs.tar.gz"
-raw_file_prefix="https://raw.githubusercontent.com/LloydAsp/NodeQuality/refs/heads/main"
+raw_file_prefix="https://raw.githubusercontent.com/ouones/NodeQuality/refs/heads/main"
+ip_quality_url="https://raw.githubusercontent.com/ouones/IPQuality/main/ip.sh"
+net_quality_url="https://raw.githubusercontent.com/ouones/NetQuality/main/net.sh"
 
 if uname -m | grep -Eq 'arm|aarch64'; then
     bench_os_url="https://github.com/LloydAsp/NodeQuality/releases/download/v0.0.2/BenchOs-arm.tar.gz"
@@ -89,8 +91,8 @@ The benchmark will be performed in a temporary system, and all traces will be de
 Therefore, it has no impact on the original environment and supports almost all linux systems.
 
 Author: Lloyd@nodeseek.com
-Github: github.com/LloydAsp/NodeQuality
-Command: bash <(curl -sL https://run.NodeQuality.com)
+Github: github.com/ouones/NodeQuality
+Command: bash <(curl -sL https://raw.githubusercontent.com/ouones/NodeQuality/main/NodeQuality.sh)
 EOF
     else
         cat <<'EOF'
@@ -100,8 +102,8 @@ EOF
 因此，它不会对原始环境产生任何影响，并且支持几乎所有 Linux 系统
 
 作者：Lloyd@nodeseek.com
-仓库：github.com/LloydAsp/NodeQuality
-命令：bash <(curl -sL https://run.NodeQuality.com)
+仓库：github.com/ouones/NodeQuality
+命令：bash <(curl -sL https://raw.githubusercontent.com/ouones/NodeQuality/main/NodeQuality.sh)
 EOF
     fi
     echo -e "\033[0m"
@@ -197,7 +199,7 @@ function clear_mount(){
     swapoff $work_dir/swap 2>/dev/null
 
     umount $work_dir/BenchOs/proc/ 2> /dev/null
-    umount $work_dir/BenchOs/sys/ 2> /dev/null
+    umount -R $work_dir/BenchOs/sys/ 2> /dev/null
     umount -R $work_dir/BenchOs/dev/ 2> /dev/null
 }
 
@@ -210,7 +212,8 @@ function load_bench_os(){
     cd $work_dir/BenchOs
 
     mount -t proc /proc proc/
-    mount --bind /sys sys/
+    mount --rbind /sys sys/
+    mount --make-rslave sys
     mount --rbind /dev dev/
     mount --make-rslave dev
 
@@ -414,17 +417,17 @@ function run_HardwareQuality(){
 
 
 function run_ip_quality(){
-    chroot_run bash <(curl -Ls https://IP.Check.Place) $opt_ipv $opt_lang -y -o /result/$ip_quality_json_filename
+    chroot_run bash <(curl -Ls "$ip_quality_url") $opt_ipv $opt_lang -y -o /result/$ip_quality_json_filename
 }
 
 function run_net_quality(){
     local params=""
     [[ "$run_net_quality_test" =~ ^[Ll]$ ]] && params=" -L"
-    chroot_run bash <(curl -Ls https://Net.Check.Place) $opt_ipv $opt_lang $params -y -o /result/$net_quality_json_filename
+    chroot_run bash <(curl -Ls "$net_quality_url") $opt_ipv $opt_lang $params -y -o /result/$net_quality_json_filename
 }
 
 function run_net_trace(){
-    chroot_run bash <(curl -Ls https://Net.Check.Place) $opt_ipv $opt_lang -R -n -S 123 -o /result/$backroute_trace_json_filename
+    chroot_run bash <(curl -Ls "$net_quality_url") $opt_ipv $opt_lang -R -n -S 123 -o /result/$backroute_trace_json_filename
 }
 
 uploadAPI="https://api.nodequality.com/api/v1/record"
@@ -439,6 +442,7 @@ function upload_result(){
 
 function post_cleanup(){
     chroot_run umount -R /dev &> /dev/null
+    chroot_run umount -R /sys &> /dev/null
     clear_mount
 
     post_check_mount
